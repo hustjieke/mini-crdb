@@ -1,8 +1,12 @@
 # mini-LSM 设计文档（W1 定稿）
 
-> 版本：v1.0　日期：2026-11-19
+> 版本：v1.1　日期：2026-11-19
 > 本文是 `docs/architecture.md` §4.1 的实现级细化：字节格式、取值规则、恢复流程与不变量。语义以本文为准；概念与权衡见架构文档。
 > 对应里程碑：M0（W1）交付 WAL 段原型；W2 memtable+水位；W3 SSTable；W4 归并迭代器/snapshot/compaction。
+>
+> 变更记录：
+> - v1.1（2026-11-19）：按 W1 代码评审（docs/code-review-W1-2026-11-19.md）修订——§3.3 写入失败语义（poison + 回退截断）与建段持久性（段头 fsync + fsync(dir)）；§3.4 补 len==0 行、细化零填充尾部与 insane len 判据；§4 崩溃窗口补"建段"行；§6.2 补 footer_len 上限。
+> - v1.0（2026-11-19）：W1 定稿。
 
 ## 1. 范围与裁剪清单
 
@@ -46,7 +50,9 @@ record（顺序排列，直至 EOF）：
 ### 3.3 写入规则
 
 - **一个 Batch 序列化为一条 record**（原子性来源）。
-- `Append` 追加后缓冲在内存；`Sync` 落盘并 fsync。事务 commit 必须 Sync（见架构 §4.3）。
+- `Append` 把 header+payload 合成单个 buffer 做 full-write 循环；`Sync` 落盘并 fsync。事务 commit 必须 Sync（见架构 §4.3）。
+- **写失败语义**（ENOSPC 短写等）：回退截断到本次 `Append` 起点（段保持可重放），writer 进入 poisoned 状态——后续 `Append` 一律报错，调用方必须轮换新段（W2 的 memtable 轮转路径处理）。
+- **建段持久性**：`CreateSegment` 写完段头后 `fsync(文件)` + `fsync(目录)`；否则崩溃可能让段文件随未落盘的目录项一起消失，已 ack 的写无从重放（不变量 4）。
 - 段满策略：无（段随 memtable 轮转，不按大小切分）。
 
 ### 3.4 重放与损坏处理（确定性规则）
@@ -56,11 +62,21 @@ record（顺序排列，直至 EOF）：
 | 情形 | 判定 | 处理 |
 |---|---|---|
 | 段头短读 / magic / version 不符 | 段不可用 | **拒绝启动**（`ErrWALCorrupt`） |
-| record 头短读（距 EOF < 8B） | 尾部 torn write | **截断到 X** + 告警，继续 |
-| len > 64MiB | 中间损坏（torn write 不会改写已写字节） | **拒绝启动** |
-| payload 短读（len 合法但字节不足） | 尾部 torn write | **截断到 X** + 告警，继续 |
-| crc 不符，且该 record 恰好结束于 EOF | 尾部损坏 | **截断到 X** + 告警，继续 |
+| record 头短读（距 EOF < 8B） | 尾部 torn write | **截断到 X** + WARN 日志，继续 |
+| len == 0，且 X..EOF 全为零字节 | 零填充尾部（崩溃时未写落的 extent 读为 0；全零区域不可能解析出合法 record） | **截断到 X** + WARN 日志，继续 |
+| len == 0，但其后有非零字节 | 中间损坏 | **拒绝启动** |
+| len > 64MiB，且 record 声称范围超出 EOF | 尾部垃圾（torn / 位翻转） | **截断到 X** + WARN 日志，继续 |
+| len > 64MiB，且其后还有足够字节 | 中间损坏 | **拒绝启动** |
+| payload 短读（len 合法但字节不足） | 尾部 torn write | **截断到 X** + WARN 日志，继续 |
+| crc 不符，且该 record 恰好结束于 EOF | 尾部损坏 | **截断到 X** + WARN 日志，继续 |
 | crc 不符，且其后还有字节 | 中间损坏 | **拒绝启动** |
+
+规则依据：
+
+- **截断不丢已 ack 数据**：Append 顺序写、commit 时 Sync，已 ack 数据必在最后一次 fsync 之前的字节前缀内；fsync 成功的前缀崩溃后必须完好可见（否则是硬件/文件系统违约，超出 WAL 规则能处理的范围）。因此首个损坏点之后的任何数据都未被 ack。
+- 截断后立即 fsync，让修好的段持久，避免下次重放再走一遍。
+- 所有截断必须由调用方记 WARN 日志（段号、GoodOffset、丢弃字节数）；`wal_tail_crc_errors` 等指标随 M1 指标设施接入。
+- 逃生口：程序级修复入口为 `ReplaySegment(repair=true)`；面向用户的 `debug wal-repair` CLI 推迟到 W5（与崩溃恢复 tooling 一并实现）。
 
 ## 4. 恢复水位与取值规则（P0-LSM-1 / P1-R4-1 定稿）
 
@@ -75,6 +91,7 @@ record（顺序排列，直至 EOF）：
 
   | 崩溃点 | 重启行为 | 结果 |
   |---|---|---|
+  | 建段（段头 fsync + fsync(dir)）完成之前 | 段文件可能随目录项一起不可见 | 不丢已 ack：该段不可能含已 ack 的写（首个 ack 只能发生在建段完成后的 Sync） |
   | rename + fsync(dir) 之前 | 新 SST 不可见 → 段号 > 旧 maxFlushed → WAL 被重放 | 不丢 |
   | rename + fsync(dir) 之后、删段之前 | 新 SST 可见 → maxFlushed 含它 → 段被跳过 | 不丢不脏（重放幂等性不依赖） |
   | 删段之后 | 数据在 SST 中 | 正常 |
@@ -117,6 +134,7 @@ footer（变长，从文件尾定位）：
   magic(8B)            = 'M','S','S','T','0','0','0','1'
 
 读取：读文件尾 12B → footer_len + magic → footer 起点 = size − 12 − footer_len。
+`footer_len` 合法上限 64KB（footer 仅含定长字段 + smallest/largest 两个 key）；读出超限即 `ErrSSTCorrupt`，拒绝打开该文件。
 ```
 
 - block 大小目标 32KB（未压缩，教学值）；点查用 index block 定位后读单个 data block。
@@ -143,8 +161,9 @@ footer（变长，从文件尾定位）：
 | # | 不变量 | 测试（所在周） |
 |---|---|---|
 | 1 | WAL 段头校验、record round-trip | `TestSegmentHeader` / `TestAppendReplayRoundtrip`（W1） |
-| 2 | 尾部 torn write 截断 | `TestTornTail*`（W1） |
-| 3 | 中间损坏拒绝启动 | `TestBadCRCMiddle*` / `TestInsaneLen`（W1） |
+| 2 | 尾部 torn write / 零填充尾部截断 | `TestTornTail*` / `TestZeroFilledTail` / `TestInsaneLenTail`（W1） |
+| 3 | 中间损坏拒绝启动 | `TestBadCRCMiddle` / `TestInsaneLenMiddle` / `TestZeroFilledMiddle`（W1） |
+| 3a | WAL 写失败不破坏段（poison + 回退截断）；建段含 dir fsync | `TestAppendShortWrite` / `TestCreateSegmentDirSync`（W1） |
 | 4 | 段号永不复用；nextMemNum 恢复 | `TestNextMemNumAfterRestart`（W3–W4） |
 | 5 | maxFlushedMemNum 单调不减 | `TestMemNumMonotonic`（W4–W5） |
 | 6 | flush 后段回收；rename 后删段前崩溃不丢不脏 | `TestSegmentRecycled` / `TestCrashBetweenRenameAndDelete`（W3–W5） |

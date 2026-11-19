@@ -258,13 +258,42 @@ func TestBadCRCMiddle(t *testing.T) {
 	}
 }
 
-func TestInsaneLen(t *testing.T) {
+func TestInsaneLenTail(t *testing.T) {
 	dir := t.TempDir()
 	path := writeRecords(t, dir, 1, []byte("rec1"))
-	// len = 1<<30（>64MiB）：中间损坏。
+	// len = 1<<30（>64MiB）且 record 声称范围超出 EOF：尾部垃圾 → 截断。
 	var hdr [recordHeaderLen]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], 1<<30)
 	appendRaw(t, path, hdr[:])
+
+	got, st, err := replayAll(t, path, true)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if !st.Truncated || st.Records != 1 || len(got) != 1 || string(got[0]) != "rec1" {
+		t.Fatalf("stats: %+v, got %q", st, got)
+	}
+}
+
+func TestInsaneLenMiddle(t *testing.T) {
+	dir := t.TempDir()
+	path := writeRecords(t, dir, 1, []byte("rec1"))
+	// len 超限且其后"还有足够字节"（稀疏扩展文件）：中间损坏 → 拒绝启动。
+	var hdr [recordHeaderLen]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], maxRecordSize+1)
+	appendRaw(t, path, hdr[:])
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(fi.Size() + maxRecordSize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
 
 	if _, _, err := replayAll(t, path, true); !errors.Is(err, ErrWALCorrupt) {
 		t.Fatalf("expected ErrWALCorrupt, got %v", err)
@@ -283,5 +312,139 @@ func TestEmptySegment(t *testing.T) {
 	}
 	if st.GoodOffset != walHeaderSize {
 		t.Fatalf("GoodOffset = %d, want %d", st.GoodOffset, walHeaderSize)
+	}
+}
+
+// stubWalFile 注入写故障的 walFile 实现。
+type stubWalFile struct {
+	data     []byte
+	failNext bool // 下一次 Write 短写并返回 ENOSPC 形态错误
+}
+
+func (s *stubWalFile) Write(p []byte) (int, error) {
+	if s.failNext {
+		s.failNext = false
+		n := len(p) / 2
+		s.data = append(s.data, p[:n]...)
+		return n, errors.New("no space left on device")
+	}
+	s.data = append(s.data, p...)
+	return len(p), nil
+}
+
+func (s *stubWalFile) Sync() error { return nil }
+
+func (s *stubWalFile) Truncate(size int64) error {
+	s.data = s.data[:size]
+	return nil
+}
+
+func (s *stubWalFile) Close() error { return nil }
+
+func TestAppendShortWrite(t *testing.T) {
+	stub := &stubWalFile{}
+	if err := writeSegmentHeader(stub); err != nil {
+		t.Fatal(err)
+	}
+	w := &SegmentWriter{f: stub, off: walHeaderSize}
+	if err := w.Append([]byte("rec1")); err != nil {
+		t.Fatal(err)
+	}
+	goodOff := w.off
+
+	// 第二次 Append 遭遇 ENOSPC 短写：应报错并回退截断到起点。
+	stub.failNext = true
+	if err := w.Append([]byte("rec2")); err == nil {
+		t.Fatal("expected write failure")
+	}
+	if int64(len(stub.data)) != goodOff {
+		t.Fatalf("rollback: data len %d, want %d", len(stub.data), goodOff)
+	}
+	// writer 已 poisoned：后续 Append 一律报错。
+	if err := w.Append([]byte("rec3")); err == nil {
+		t.Fatal("poisoned writer must reject Append")
+	}
+	// 段保持可重放：rec1 完好，无截断标记、无 ErrWALCorrupt。
+	dir := t.TempDir()
+	path := filepath.Join(dir, SegmentFileName(1))
+	if err := os.WriteFile(path, stub.data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, st, err := replayAll(t, path, false)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if st.Truncated || st.Records != 1 || len(got) != 1 || string(got[0]) != "rec1" {
+		t.Fatalf("stats: %+v, got %q", st, got)
+	}
+}
+
+func TestCreateSegmentDirSync(t *testing.T) {
+	dir := t.TempDir()
+	calls := 0
+	orig := syncDir
+	syncDir = func(d string) error {
+		calls++
+		return orig(d)
+	}
+	defer func() { syncDir = orig }()
+
+	w, err := CreateSegment(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if calls != 1 {
+		t.Fatalf("syncDir called %d times, want 1", calls)
+	}
+}
+
+func TestZeroFilledTail(t *testing.T) {
+	dir := t.TempDir()
+	path := writeRecords(t, dir, 1, []byte("rec1"), []byte("rec2"))
+	// 崩溃留下的零填充块（未写落的 extent 读为 0）：截断。
+	appendRaw(t, path, make([]byte, 4096))
+
+	got, st, err := replayAll(t, path, true)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if !st.Truncated || st.Records != 2 || len(got) != 2 {
+		t.Fatalf("stats: %+v, got %d records", st, len(got))
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != st.GoodOffset {
+		t.Fatalf("file size %d != GoodOffset %d", fi.Size(), st.GoodOffset)
+	}
+}
+
+func TestZeroFilledMiddle(t *testing.T) {
+	dir := t.TempDir()
+	path := writeRecords(t, dir, 1, []byte("rec1"))
+	// 零区域后面还跟着非零字节：中间损坏，拒绝启动。
+	appendRaw(t, path, make([]byte, 16))
+	appendRaw(t, path, rawRecord(t, []byte("rec2")))
+
+	if _, _, err := replayAll(t, path, true); !errors.Is(err, ErrWALCorrupt) {
+		t.Fatalf("expected ErrWALCorrupt, got %v", err)
+	}
+}
+
+func TestReplayReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := writeRecords(t, dir, 1, []byte("rec1"))
+	// repair=false 不需要写权限。
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	got, st, err := replayAll(t, path, false)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if st.Records != 1 || st.Truncated || len(got) != 1 {
+		t.Fatalf("stats: %+v", st)
 	}
 }

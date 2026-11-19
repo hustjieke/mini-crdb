@@ -37,12 +37,21 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // 调用方应拒绝启动。
 var ErrWALCorrupt = errors.New("lsm: wal segment corrupt")
 
+// walFile 抽象 *os.File，便于测试注入短写 / ENOSPC 等故障。
+type walFile interface {
+	io.Writer
+	Sync() error
+	Truncate(size int64) error
+	Close() error
+}
+
 // SegmentWriter 向单个 WAL 段追加 record。不是并发安全的：
 // 按设计（docs/lsm-design.md §5）由全局写锁串行使用。
 type SegmentWriter struct {
-	mu  sync.Mutex // 仅保护 Sync 与 Append 的交错；同一时刻只有一个写者
-	f   *os.File
-	off int64 // 当前写入偏移（含段头）
+	mu     sync.Mutex // 仅保护 Sync 与 Append 的交错；同一时刻只有一个写者
+	f      walFile
+	off    int64 // 当前写入偏移（含段头）；写失败回退截断时使用
+	failed bool  // 写失败后置位：writer 报废（段已回退截断、保持可重放）
 }
 
 // SegmentFileName 返回段号对应的文件名（%06d.log，超出位宽自然扩展）。
@@ -78,17 +87,44 @@ func ListSegments(dir string) ([]uint64, error) {
 	return nums, nil
 }
 
-// CreateSegment 创建新段（写入段头）。文件已存在则报错——段号永不复用。
+// syncDir 落盘目录项，保证崩溃后段文件本身可见。
+// 包级变量以便测试断言（TestCreateSegmentDirSync）。
+var syncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// writeSegmentHeader 写入 6B 段头。
+func writeSegmentHeader(w io.Writer) error {
+	var hdr [walHeaderSize]byte
+	hdr[0], hdr[1], hdr[2], hdr[3] = walMagic0, walMagic1, walMagic2, walMagic3
+	binary.LittleEndian.PutUint16(hdr[4:], walVersion)
+	_, err := w.Write(hdr[:])
+	return err
+}
+
+// CreateSegment 创建新段并持久化（段头 fsync + fsync(dir)）：
+// 否则崩溃可能让段文件随目录项一起消失，已 ack 的写无从重放
+// （不变量 4；崩溃窗口见 docs/lsm-design.md §4）。文件已存在则报错——段号永不复用。
 func CreateSegment(dir string, num uint64) (*SegmentWriter, error) {
 	path := filepath.Join(dir, SegmentFileName(num))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	var hdr [walHeaderSize]byte
-	hdr[0], hdr[1], hdr[2], hdr[3] = walMagic0, walMagic1, walMagic2, walMagic3
-	binary.LittleEndian.PutUint16(hdr[4:], walVersion)
-	if _, err := f.Write(hdr[:]); err != nil {
+	if err := writeSegmentHeader(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := syncDir(dir); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -96,24 +132,49 @@ func CreateSegment(dir string, num uint64) (*SegmentWriter, error) {
 }
 
 // Append 追加一条 record（len + crc + payload）。payload 必须非空且 ≤ 64MiB。
+//
+// 写失败（如 ENOSPC 短写）时：回退截断到本次 Append 的起点使段保持可重放，
+// 并将 writer 置为 failed——后续 Append 一律报错，调用方必须轮换新段
+// （见 docs/lsm-design.md §3.3）。
 func (w *SegmentWriter) Append(payload []byte) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.failed {
+		return errors.New("lsm: wal writer poisoned by previous write failure")
+	}
 	if len(payload) == 0 || len(payload) > maxRecordSize {
 		return fmt.Errorf("lsm: invalid record size %d", len(payload))
 	}
-	var hdr [recordHeaderLen]byte
-	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(hdr[4:8], crc32.Checksum(payload, castagnoli))
-	if _, err := w.f.Write(hdr[:]); err != nil {
-		return err
+	buf := make([]byte, recordHeaderLen+len(payload))
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(buf[4:8], crc32.Checksum(payload, castagnoli))
+	copy(buf[recordHeaderLen:], payload)
+	if err := writeFull(w.f, buf); err != nil {
+		w.f.Truncate(w.off) // 尽力回退；失败则由重放侧的尾部截断规则兜底
+		w.failed = true
+		return fmt.Errorf("lsm: wal append: %w", err)
 	}
-	n, err := w.f.Write(payload)
-	w.off += int64(recordHeaderLen + n)
-	return err
+	w.off += int64(len(buf))
+	return nil
 }
 
-// Sync 将已追加的内容落盘并 fsync。
+// writeFull 循环写直到 p 全部落盘或出错。
+func writeFull(w io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := w.Write(p)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return nil
+}
+
+// Sync 将已追加的内容落盘并 fsync。poisoned writer 仍可 Sync/Close：
+// 失败前已追加的字节是完好的。
 func (w *SegmentWriter) Sync() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -138,13 +199,19 @@ type ReplayStats struct {
 //
 // 损坏处理（docs/lsm-design.md §3.4）：
 //   - 段头非法 → ErrWALCorrupt；
-//   - 尾部 torn write / 尾部损坏 → 告警并截断到 GoodOffset，返回成功；
-//   - 中间损坏（len 超限、crc 不符且其后还有字节）→ ErrWALCorrupt。
+//   - 尾部 torn write / 零填充尾部 / 尾部损坏 → 告警并截断到 GoodOffset，返回成功
+//     （截断的正当性：已 ack 数据必在最后一次 fsync 之前的字节前缀内，
+//     首个损坏点之后的任何数据都未被 ack）；
+//   - 中间损坏（其后还有非零字节/足够字节）→ ErrWALCorrupt。
 //
-// repair 为 true 时才实际截断文件；否则只上报。
+// repair 为 true 时才实际截断文件（需写权限）；否则只上报。
 func ReplaySegment(path string, repair bool, fn func(payload []byte) error) (ReplayStats, error) {
 	var st ReplayStats
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	flag := os.O_RDONLY
+	if repair {
+		flag = os.O_RDWR
+	}
+	f, err := os.OpenFile(path, flag, 0)
 	if err != nil {
 		return st, err
 	}
@@ -181,9 +248,28 @@ func ReplaySegment(path string, repair bool, fn func(payload []byte) error) (Rep
 		}
 		length := binary.LittleEndian.Uint32(rh[0:4])
 		crc := binary.LittleEndian.Uint32(rh[4:8])
-		if length == 0 || length > maxRecordSize {
-			// torn write 不会改写已写字节：len 非法是中间损坏。
-			return st, fmt.Errorf("%w: %s: insane record length %d at offset %d", ErrWALCorrupt, path, length, off)
+		if length == 0 {
+			// 崩溃常在尾部留下零填充块（未写落的 extent 读为 0）；
+			// 全零区域永远解析不出合法 record（len=0 非法），截断不丢任何数据。
+			zero, err := allZeroToEOF(f)
+			if err != nil {
+				return st, err
+			}
+			if zero {
+				return truncateTail(f, path, off, size, repair, st)
+			}
+			// 零长度但其后还有非零字节：中间损坏。
+			return st, fmt.Errorf("%w: %s: zero record length at offset %d with data following",
+				ErrWALCorrupt, path, off)
+		}
+		if length > maxRecordSize {
+			if off+recordHeaderLen+int64(length) > size {
+				// record 声称的字节超出 EOF：尾部垃圾（torn/位翻转）。
+				return truncateTail(f, path, off, size, repair, st)
+			}
+			// 其后还有足够字节：中间损坏。
+			return st, fmt.Errorf("%w: %s: insane record length %d at offset %d",
+				ErrWALCorrupt, path, length, off)
 		}
 		payload := make([]byte, length)
 		if _, err := io.ReadFull(f, payload); err != nil {
@@ -206,8 +292,28 @@ func ReplaySegment(path string, repair bool, fn func(payload []byte) error) (Rep
 	}
 }
 
+// allZeroToEOF 报告从当前位置到 EOF 是否全为 0 字节。
+func allZeroToEOF(f *os.File) (bool, error) {
+	var buf [32 << 10]byte
+	for {
+		n, err := f.Read(buf[:])
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return false, nil
+			}
+		}
+		if err == io.EOF {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
 // truncateTail 处理尾部损坏：截断（repair 时）并返回带 Truncated 标记的结果。
-// off 为最后一条完好 record 的末尾偏移。
+// off 为最后一条完好 record 的末尾偏移。截断后立即 fsync，
+// 让"修好的段"立刻持久，避免下次重放又走一遍截断。
 func truncateTail(
 	f *os.File, path string, off, size int64, repair bool, st ReplayStats,
 ) (ReplayStats, error) {
@@ -215,6 +321,9 @@ func truncateTail(
 	st.GoodOffset = off
 	if off < size && repair {
 		if err := f.Truncate(off); err != nil {
+			return st, err
+		}
+		if err := f.Sync(); err != nil {
 			return st, err
 		}
 	}

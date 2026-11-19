@@ -21,6 +21,8 @@ lint:
 		echo "golangci-lint not installed, skipping"; \
 	fi
 
+# TODO(W4)：接入 Pebble 作为测试 oracle 后，补一条反向断言：
+# go list -deps -test ./pkg/lsm 必须含 pebble（否则 oracle 没真装上）。
 check-deps:
 	@if go list -deps ./cmd/mini-crdb | grep -q cockroachdb/pebble; then \
 		echo "ERROR: cockroachdb/pebble must not be a dependency of mini-crdb"; \

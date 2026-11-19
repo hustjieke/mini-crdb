@@ -16,6 +16,9 @@ import (
 	_ "net/http/pprof"
 )
 
+// startedAt 进程级指标；包级注册避免同进程二次 Start 时 duplicate expvar panic。
+var startedAt = expvar.NewString("mini_crdb_started_at")
+
 // Server 装配各子系统并管理生命周期。
 // M0（当前）：数据目录布局 + debug 端点（/debug/pprof、/debug/vars）+ 占位 SQL listener。
 // M1 起：打开 LSM、校验 format-version、HLC clamp、恢复 WAL（见 docs/architecture.md §5.3）。
@@ -61,6 +64,8 @@ func (s *Server) Start() error {
 	// 占位 SQL listener：M2 前仅返回提示。
 	sqlLn, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
+		// 清理已启动的 http listener，避免进程内重试/测试场景泄漏。
+		s.httpSrv.Close()
 		return fmt.Errorf("listen sql: %w", err)
 	}
 	s.sqlLn = sqlLn
@@ -75,7 +80,7 @@ func (s *Server) Start() error {
 		}
 	}()
 
-	expvar.NewString("mini_crdb_started_at").Set(time.Now().Format(time.RFC3339))
+	startedAt.Set(time.Now().Format(time.RFC3339))
 	return nil
 }
 
