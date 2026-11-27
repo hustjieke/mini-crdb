@@ -1,7 +1,8 @@
 # mini-crdb 功能拆解、任务分解与排期
 
-> 版本：v0.5　日期：2026-11-18
-> 配套文档：[architecture.md](architecture.md)（架构设计）、[review-2026-11-18.md](review-2026-11-18.md)（评审意见与处理状态）
+> 版本：v0.6　日期：2026-11-27
+> 配套文档：[architecture.md](architecture.md)（架构设计）、[lsm-design.md](lsm-design.md)（mini-LSM 实现级设计）、[reading-list.md](reading-list.md)（论文阅读清单）、[review-2026-11-18.md](review-2026-11-18.md)（评审意见与处理状态）
+> v0.6 变更：WBS 每周挂上对应论文（详见 reading-list.md）。
 > v0.5 变更（按第四轮评审 §9）：采纳 P1-R4-1（水位取值规则写死进 W3–W5）、P1-R4-2（memtable 改无锁跳表）；修正排期口径——**M1 收口至 W6 末（2027-01-01，R4-3 选项①）**；**周编号连续化，补上 02/15–02/19（R4-4），M4 提前至 2027-04-23**；可砍规则改为按时间序（R4-5）；R4-6~12 收尾项进 WBS。总周期 **22 人周**不变（W12 为春节缓冲周）。
 > v0.4 变更：补 WAL 恢复水位与快照语义；向量化移至 M4；Pebble dev-only oracle；总周期 18 → 22 人周。
 > 估算基准：**1 名工程师全职**；多人或兼职可按比例折算。
@@ -94,48 +95,49 @@ P0 = 必须（v0.1.0 交付），P1 = 重要（尽力交付），P2 = 可选（�
 ## 3. 任务分解（WBS，按周）
 
 > W1 自 2026-11-23（周一）起；**Wn 起始日 = 2026-11-23 + (n−1)×7 天**。
+> "论文"列为该周实现内容的原理读物，读法见 [reading-list.md](reading-list.md)。
 
 ### 阶段一：mini-LSM 与 KV（W1–W6 → M1，W6 含元旦缓冲）
 
-| 周 | 起止 | 任务 | 产出 |
-|---|---|---|---|
-| W1 | 11/23–11/27 | go module 与目录骨架；cobra CLI；日志/配置；**mini-LSM 设计文档定稿**（WAL 段格式与**取值规则**、恢复水位、快照语义、并发模型、SST/footer、compaction 策略、裁剪清单）；**WAL 段原型**（append/replay/段头校验）；Makefile/CI | **M0** |
-| W2 | 11/30–12/04 | memtable（**无锁跳表**）+ 并发模型（单写者/原子切换）；WAL 恢复 + **水位方案 A 落地**（段号=memtable 号）；**写停顿策略**（队列上限 + `ErrWriteStall`）；put/get/delete | memtable+WAL 可用 |
-| W3 | 12/07–12/11 | SSTable（block/index/**footer 元数据**）+ flush + 段回收；启动目录重建 + 原子文件替换；`format-version`；**MVCC 编码（自研后缀 + golden 对拍 + 表前缀断言 `EC 89`）+ 比较器内建（R4-12 前移，与 LSM 无耦合）** | flush 链路通 + 编码对拍绿 |
-| W4 | 12/14–12/18 | 归并迭代器 + **snapshot（注册即 pin，不冻结）** + version set/refcount + compaction（L0→L1，输出 memnum 取值规则）+ crash recovery；**model-based 测试骨架 + Pebble oracle（dev-only）接入**；**checkpoint：LSM 未过 model/oracle → 砍向量化** | mini-LSM 完整 |
-| W5 | 12/21–12/25 | MVCC 读写路径；**水位三测试 + 取值规则不变量测试 + snapshot 语义三测试 + 长扫描不阻塞 commit 回归**；model/oracle 测试主体 | MVCC 可用 |
-| W6 | 12/28–01/01（元旦缓冲） | `pkg/kv/txn`：Step A 事务（写缓冲 + SI + OCC）+ **错误契约（含 ErrWriteStall）**；HLC + **`last_ts` 持久化** + 启动 clamp；**活跃读者注册表（注册即 pin）**；GC 接口 no-op；可观测项；时钟回拨单测；kv0/kv95 基线 | **M1** |
+| 周 | 起止 | 任务 | 产出 | 论文 |
+|---|---|---|---|---|
+| W1 | 11/23–11/27 | go module 与目录骨架；cobra CLI；日志/配置；**mini-LSM 设计文档定稿**（WAL 段格式与**取值规则**、恢复水位、快照语义、并发模型、SST/footer、compaction 策略、裁剪清单）；**WAL 段原型**（append/replay/段头校验）；Makefile/CI | **M0** | [ARIES](https://web.stanford.edu/class/cs345d-01/rl/aries.pdf) |
+| W2 | 11/30–12/04 | memtable（**无锁跳表**）+ 并发模型（单写者/原子切换）；WAL 恢复 + **水位方案 A 落地**（段号=memtable 号）；**写停顿策略**（队列上限 + `ErrWriteStall`）；put/get/delete | memtable+WAL 可用 | [Skip Lists](https://ftp.cs.umd.edu/pub/skipLists/skiplists.pdf) |
+| W3 | 12/07–12/11 | SSTable（block/index/**footer 元数据**）+ flush + 段回收；启动目录重建 + 原子文件替换；`format-version`；**MVCC 编码（自研后缀 + golden 对拍 + 表前缀断言 `EC 89`）+ 比较器内建（R4-12 前移，与 LSM 无耦合）** | flush 链路通 + 编码对拍绿 | [Bigtable](https://static.googleusercontent.com/media/research.google.com/en//archive/bigtable-osdi06.pdf) |
+| W4 | 12/14–12/18 | 归并迭代器 + **snapshot（注册即 pin，不冻结）** + version set/refcount + compaction（L0→L1，输出 memnum 取值规则）+ crash recovery；**model-based 测试骨架 + Pebble oracle（dev-only）接入**；**checkpoint：LSM 未过 model/oracle → 砍向量化** | mini-LSM 完整 | [LSM-tree](https://www.cs.umb.edu/~poneil/lsmtree.pdf)、[LSM Survey](https://arxiv.org/abs/1812.07527) |
+| W5 | 12/21–12/25 | MVCC 读写路径；**水位三测试 + 取值规则不变量测试 + snapshot 语义三测试 + 长扫描不阻塞 commit 回归**；model/oracle 测试主体 | MVCC 可用 | [Berenson SI](https://www.microsoft.com/en-us/research/publication/a-critique-of-ansi-sql-isolation-levels/)、[MVCC 评测](https://www.vldb.org/pvldb/vol10/p781-Wu.pdf) |
+| W6 | 12/28–01/01（元旦缓冲） | `pkg/kv/txn`：Step A 事务（写缓冲 + SI + OCC）+ **错误契约（含 ErrWriteStall）**；HLC + **`last_ts` 持久化** + 启动 clamp；**活跃读者注册表（注册即 pin）**；GC 接口 no-op；可观测项；时钟回拨单测；kv0/kv95 基线 | **M1** | [Lamport](https://amturing.acm.org/p558-lamport.pdf)、[HLC](https://www.cse.buffalo.edu/tech-reports/2014-04.pdf) |
 
 ### 阶段二：SQL 层（W7–W10 → M2）
 
-| 周 | 起止 | 任务 | 产出 |
-|---|---|---|---|
-| W7 | 01/04–01/08 | `pkg/catalog`：精简描述符（含 version）、系统表自举、缓存（失配重试）、**ID 与描述符同事务分配**；表数据 key 布局（rowenc 简版） | catalog 单测全绿 |
-| W8 | 01/11–01/15 | **parser spike（1 天出结论）**：候选 auxten/postgresql-parser（Apache-2.0）vs 备选，量化语法覆盖（P0 语法子集）/依赖数/二进制体积/适配成本；AST 适配层；`pkg/sql/sem` 类型系统与表达式求值（**三值逻辑**） | parser 决策落地、表达式单测 |
-| W9 | 01/18–01/22 | planner 骨架：scan/filter/render/insert/update/delete/createTable/dropTable；行式 executor 火山框架 | 计划构建单测 |
-| W10 | 01/25–01/29 | executor 接通 KV Txn；REPL（`mini-crdb sql`）；sqllogic runner + 首批 100 用例 | **M2**：CRUD 全链路跑通 |
+| 周 | 起止 | 任务 | 产出 | 论文 |
+|---|---|---|---|---|
+| W7 | 01/04–01/08 | `pkg/catalog`：精简描述符（含 version）、系统表自举、缓存（失配重试）、**ID 与描述符同事务分配**；表数据 key 布局（rowenc 简版） | catalog 单测全绿 | — |
+| W8 | 01/11–01/15 | **parser spike（1 天出结论）**：候选 auxten/postgresql-parser（Apache-2.0）vs 备选，量化语法覆盖（P0 语法子集）/依赖数/二进制体积/适配成本；AST 适配层；`pkg/sql/sem` 类型系统与表达式求值（**三值逻辑**） | parser 决策落地、表达式单测 | — |
+| W9 | 01/18–01/22 | planner 骨架：scan/filter/render/insert/update/delete/createTable/dropTable；行式 executor 火山框架 | 计划构建单测 | [Volcano](https://dl.acm.org/doi/10.1109/69.273032) |
+| W10 | 01/25–01/29 | executor 接通 KV Txn；REPL（`mini-crdb sql`）；sqllogic runner + 首批 100 用例 | **M2**：CRUD 全链路跑通 | — |
 
 ### 阶段三：功能完整（W11–W15 → M3，W12 为春节缓冲）
 
-| 周 | 起止 | 任务 | 产出 |
-|---|---|---|---|
-| W11 | 02/01–02/05 | 二级索引：编码、`CREATE INDEX`（空表）、写入维护；**UNIQUE 唯一性校验（先读后写）** | 索引写入/唯一性测试 |
-| W12 | 02/08–02/12 | （春节缓冲）**IndexBackfill 作业（分批扫描 + 进度 meta key + 可中断续跑）** | — |
-| W13 | 02/15–02/19 | 索引选择与回表；`ORDER BY` / `LIMIT` 完善；显式事务 BEGIN/COMMIT/ROLLBACK（自动重试仅识别错误契约） | 索引查询/事务用例通过 |
-| W14 | 02/22–02/26 | 行式聚合：COUNT/SUM/AVG/MIN/MAX + GROUP BY / HAVING（hash aggregate）；sqllogic 用例扩充至 300+ | 聚合用例通过 |
-| W15 | 03/01–03/05 | 聚合收尾 + ycsb-like benchmark + **kv0/kv95 对比报告** + 缓冲 | **M3** |
+| 周 | 起止 | 任务 | 产出 | 论文 |
+|---|---|---|---|---|
+| W11 | 02/01–02/05 | 二级索引：编码、`CREATE INDEX`（空表）、写入维护；**UNIQUE 唯一性校验（先读后写）** | 索引写入/唯一性测试 | — |
+| W12 | 02/08–02/12 | （春节缓冲）**IndexBackfill 作业（分批扫描 + 进度 meta key + 可中断续跑）** | — | [F1 schema change](https://www.vldb.org/pvldb/vol6/p1045-rae.pdf)（选读） |
+| W13 | 02/15–02/19 | 索引选择与回表；`ORDER BY` / `LIMIT` 完善；显式事务 BEGIN/COMMIT/ROLLBACK（自动重试仅识别错误契约） | 索引查询/事务用例通过 | [Selinger](https://dl.acm.org/doi/10.1145/582095.582099)（选读） |
+| W14 | 02/22–02/26 | 行式聚合：COUNT/SUM/AVG/MIN/MAX + GROUP BY / HAVING（hash aggregate）；sqllogic 用例扩充至 300+ | 聚合用例通过 | — |
+| W15 | 03/01–03/05 | 聚合收尾 + ycsb-like benchmark + **kv0/kv95 对比报告** + 缓冲 | **M3** | [YCSB](https://dl.acm.org/doi/10.1145/1807128.1807152)（选读） |
 
 ### 阶段四：Step B、GC、向量化与发布（W16–W22 → M4）
 
-| 周 | 起止 | 任务 | 产出 |
-|---|---|---|---|
-| W16 | 03/08–03/12 | **事务 Step B**：write intent（独立 lock 前缀）+ transaction record + intent resolve | Step B 单测 |
-| W17 | 03/15–03/19 | **Step B 收尾：读遇 intent 处理 + 锁等待超时**；intent 存活数指标 | Step B 集成测试通过 |
-| W18 | 03/22–03/26 | **MVCC GC 实现**（compaction 归并路径按 watermark 回收，含活跃读保护）+ **后台定期 compaction 触发**；**DROP TABLE 后台删除作业**（复用 backfill 框架）；**W18 末检查点：Step B/GC 未收口 → 跳过 W19–W20 向量化（R4-5）** | GC/删除作业测试 |
-| W19 | 03/29–04/02 | **向量化（按实现顺序）：`pkg/sql/col` 列式 batch（池化 + Reset）→ vecFilter / vecRender → `ScanBatch` 契约 → vecTableReader** | 向量化 filter/render/scan 单测 |
-| W20 | 04/05–04/09 | **vecHashAgg（`--vec-mem-limit`）+ 引擎选择（`vectorize=auto`）+ NULL 三值逻辑对齐 + 双引擎差分测试** | 差分测试通过 |
-| W21 | 04/12–04/16 | 性能调优（WAL group commit、可选 block cache）；稳定性回归；**有余量时**：pgwire 最小子集 / JOIN | benchmark 报告 |
-| W22 | 04/19–04/23 | 文档定稿（README、demo 指南、设计文档）；打包发布脚本；**法务 checklist（NOTICE、BSL Change Date、pebble-free CI 断言与 nm 检查记录）**；v0.1.0 tag | **M4**：v0.1.0 发布 |
+| 周 | 起止 | 任务 | 产出 | 论文 |
+|---|---|---|---|---|
+| W16 | 03/08–03/12 | **事务 Step B**：write intent（独立 lock 前缀）+ transaction record + intent resolve | Step B 单测 | [CockroachDB](https://dl.acm.org/doi/10.1145/3318464.3386134)、[Percolator](https://research.google/pubs/pub36726/) |
+| W17 | 03/15–03/19 | **Step B 收尾：读遇 intent 处理 + 锁等待超时**；intent 存活数指标 | Step B 集成测试通过 | [Spanner](https://static.googleusercontent.com/media/research.google.com/en//archive/spanner-osdi2012.pdf) |
+| W18 | 03/22–03/26 | **MVCC GC 实现**（compaction 归并路径按 watermark 回收，含活跃读保护）+ **后台定期 compaction 触发**；**DROP TABLE 后台删除作业**（复用 backfill 框架）；**W18 末检查点：Step B/GC 未收口 → 跳过 W19–W20 向量化（R4-5）** | GC/删除作业测试 | [MVCC 评测](https://www.vldb.org/pvldb/vol10/p781-Wu.pdf)（GC 维度） |
+| W19 | 03/29–04/02 | **向量化（按实现顺序）：`pkg/sql/col` 列式 batch（池化 + Reset）→ vecFilter / vecRender → `ScanBatch` 契约 → vecTableReader** | 向量化 filter/render/scan 单测 | [MonetDB/X100](http://cidrdb.org/cidr2005/papers/P19.pdf) |
+| W20 | 04/05–04/09 | **vecHashAgg（`--vec-mem-limit`）+ 引擎选择（`vectorize=auto`）+ NULL 三值逻辑对齐 + 双引擎差分测试** | 差分测试通过 | [MonetDB/X100](http://cidrdb.org/cidr2005/papers/P19.pdf)（续） |
+| W21 | 04/12–04/16 | 性能调优（WAL group commit、可选 block cache）；稳定性回归；**有余量时**：pgwire 最小子集 / JOIN | benchmark 报告 | — |
+| W22 | 04/19–04/23 | 文档定稿（README、demo 指南、设计文档）；打包发布脚本；**法务 checklist（NOTICE、BSL Change Date、pebble-free CI 断言与 nm 检查记录）**；v0.1.0 tag | **M4**：v0.1.0 发布 | — |
 
 **M4 可砍规则（按时间序，R4-5）**：W18 末若 Step B/GC 未收口 → 直接跳过 W19–W20 向量化；W21 的 pgwire/JOIN 只在有余量时做。
 
