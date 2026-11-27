@@ -1,10 +1,13 @@
 package lsm
 
+// 注意：本包测试禁止使用 t.Parallel()——syncDir 等包级变量会被测试替换。
+
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -360,9 +363,12 @@ func TestAppendShortWrite(t *testing.T) {
 	if int64(len(stub.data)) != goodOff {
 		t.Fatalf("rollback: data len %d, want %d", len(stub.data), goodOff)
 	}
-	// writer 已 poisoned：后续 Append 一律报错。
-	if err := w.Append([]byte("rec3")); err == nil {
-		t.Fatal("poisoned writer must reject Append")
+	// writer 已 poisoned：后续 Append 一律报 ErrWALPoisoned。
+	if !w.Poisoned() {
+		t.Fatal("writer should report Poisoned()")
+	}
+	if err := w.Append([]byte("rec3")); !errors.Is(err, ErrWALPoisoned) {
+		t.Fatalf("poisoned writer must reject Append with ErrWALPoisoned, got %v", err)
 	}
 	// 段保持可重放：rec1 完好，无截断标记、无 ErrWALCorrupt。
 	dir := t.TempDir()
@@ -446,5 +452,66 @@ func TestReplayReadOnly(t *testing.T) {
 	}
 	if st.Records != 1 || st.Truncated || len(got) != 1 {
 		t.Fatalf("stats: %+v", st)
+	}
+}
+
+func TestBadCRCZeroTail(t *testing.T) {
+	dir := t.TempDir()
+	path := writeRecords(t, dir, 1, []byte("rec1"), []byte("rec2"))
+	// 损坏 rec2 的 payload，再追加全零区域（preallocation 崩溃形态）：
+	// crc 不符 + 其后全零 → 尾部截断，而非中间损坏。
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{0x00}, fi.Size()-1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	appendRaw(t, path, make([]byte, 4096))
+
+	got, st, err := replayAll(t, path, true)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if !st.Truncated || st.Records != 1 || len(got) != 1 || string(got[0]) != "rec1" {
+		t.Fatalf("stats: %+v, got %q", st, got)
+	}
+}
+
+// chunkWriter 每次最多写 max 字节且返回 err==nil：测试 writeFull 的续写分支。
+type chunkWriter struct {
+	max  int
+	data []byte
+}
+
+func (c *chunkWriter) Write(p []byte) (int, error) {
+	if len(p) > c.max {
+		p = p[:c.max]
+	}
+	c.data = append(c.data, p...)
+	return len(p), nil
+}
+
+type zeroWriter struct{}
+
+func (z *zeroWriter) Write(p []byte) (int, error) { return 0, nil }
+
+func TestWriteFull(t *testing.T) {
+	// n>0 且 err==nil 的短写：循环续写到全部落盘。
+	cw := &chunkWriter{max: 3}
+	if err := writeFull(cw, []byte("abcdefg")); err != nil {
+		t.Fatalf("writeFull: %v", err)
+	}
+	if string(cw.data) != "abcdefg" {
+		t.Fatalf("data = %q", cw.data)
+	}
+	// n==0 且 err==nil：io.ErrShortWrite。
+	if err := writeFull(&zeroWriter{}, []byte("a")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected io.ErrShortWrite, got %v", err)
 	}
 }

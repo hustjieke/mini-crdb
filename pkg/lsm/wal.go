@@ -37,6 +37,10 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // 调用方应拒绝启动。
 var ErrWALCorrupt = errors.New("lsm: wal segment corrupt")
 
+// ErrWALPoisoned 表示 writer 因前一次写失败而报废（段已回退截断、保持可重放），
+// 调用方必须轮换新段，不得在原段上继续写（见 docs/lsm-design.md §3.3）。
+var ErrWALPoisoned = errors.New("lsm: wal writer poisoned")
+
 // walFile 抽象 *os.File，便于测试注入短写 / ENOSPC 等故障。
 type walFile interface {
 	io.Writer
@@ -48,10 +52,11 @@ type walFile interface {
 // SegmentWriter 向单个 WAL 段追加 record。不是并发安全的：
 // 按设计（docs/lsm-design.md §5）由全局写锁串行使用。
 type SegmentWriter struct {
-	mu     sync.Mutex // 仅保护 Sync 与 Append 的交错；同一时刻只有一个写者
-	f      walFile
-	off    int64 // 当前写入偏移（含段头）；写失败回退截断时使用
-	failed bool  // 写失败后置位：writer 报废（段已回退截断、保持可重放）
+	mu      sync.Mutex // 仅保护 Sync 与 Append 的交错；同一时刻只有一个写者
+	f       walFile
+	off     int64 // 当前写入偏移（含段头）；写失败回退截断时使用
+	failed  bool  // 写失败后置位：writer 报废（段已回退截断、保持可重放）
+	failErr error // 导致 poisoned 的原始错误
 }
 
 // SegmentFileName 返回段号对应的文件名（%06d.log，超出位宽自然扩展）。
@@ -116,17 +121,20 @@ func CreateSegment(dir string, num uint64) (*SegmentWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writeSegmentHeader(f); err != nil {
+	fail := func(err error) (*SegmentWriter, error) {
+		// 清理半成品文件，避免调用方重试时撞 O_EXCL 的 EEXIST。
 		f.Close()
+		os.Remove(path)
 		return nil, err
+	}
+	if err := writeSegmentHeader(f); err != nil {
+		return fail(err)
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
-		return nil, err
+		return fail(err)
 	}
 	if err := syncDir(dir); err != nil {
-		f.Close()
-		return nil, err
+		return fail(err)
 	}
 	return &SegmentWriter{f: f, off: walHeaderSize}, nil
 }
@@ -140,7 +148,7 @@ func (w *SegmentWriter) Append(payload []byte) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.failed {
-		return errors.New("lsm: wal writer poisoned by previous write failure")
+		return fmt.Errorf("%w: previous write failed: %v", ErrWALPoisoned, w.failErr)
 	}
 	if len(payload) == 0 || len(payload) > maxRecordSize {
 		return fmt.Errorf("lsm: invalid record size %d", len(payload))
@@ -152,10 +160,18 @@ func (w *SegmentWriter) Append(payload []byte) error {
 	if err := writeFull(w.f, buf); err != nil {
 		w.f.Truncate(w.off) // 尽力回退；失败则由重放侧的尾部截断规则兜底
 		w.failed = true
+		w.failErr = err
 		return fmt.Errorf("lsm: wal append: %w", err)
 	}
 	w.off += int64(len(buf))
 	return nil
+}
+
+// Poisoned 报告 writer 是否已因写失败报废（调用方据此轮换新段）。
+func (w *SegmentWriter) Poisoned() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.failed
 }
 
 // writeFull 循环写直到 p 全部落盘或出错。
@@ -280,6 +296,15 @@ func ReplaySegment(path string, repair bool, fn func(payload []byte) error) (Rep
 		if crc32.Checksum(payload, castagnoli) != crc {
 			if end == size {
 				// 恰好结束于 EOF：尾部损坏。
+				return truncateTail(f, path, off, size, repair, st)
+			}
+			// 兼容 preallocation 形态（坏 record 之后全零）：
+			// 与 len==0 同理，全零区域无合法 record，截断不丢数据。
+			zero, zerr := allZeroToEOF(f)
+			if zerr != nil {
+				return st, zerr
+			}
+			if zero {
 				return truncateTail(f, path, off, size, repair, st)
 			}
 			return st, fmt.Errorf("%w: %s: crc mismatch at offset %d", ErrWALCorrupt, path, off)

@@ -25,6 +25,7 @@ var startedAt = expvar.NewString("mini_crdb_started_at")
 type Server struct {
 	cfg     Config
 	httpSrv *http.Server
+	httpLn  net.Listener
 	sqlLn   net.Listener
 }
 
@@ -55,6 +56,7 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("listen http: %w", err)
 	}
+	s.httpLn = ln
 	go func() {
 		if err := s.httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			slog.Error("http debug endpoint failed", "err", err)
@@ -85,12 +87,17 @@ func (s *Server) Start() error {
 }
 
 // Stop 优雅停机：停 listener，等待活跃连接（M1 起：等待活跃事务、flush memtable）。
+// 幂等：重复调用不再操作已关闭的资源。
 func (s *Server) Stop(ctx context.Context) error {
 	if s.sqlLn != nil {
 		s.sqlLn.Close()
+		s.sqlLn = nil
 	}
 	if s.httpSrv != nil {
-		return s.httpSrv.Shutdown(ctx)
+		err := s.httpSrv.Shutdown(ctx)
+		s.httpSrv = nil
+		s.httpLn = nil
+		return err
 	}
 	return nil
 }

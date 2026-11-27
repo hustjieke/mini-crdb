@@ -1,10 +1,11 @@
 # mini-LSM 设计文档（W1 定稿）
 
-> 版本：v1.1　日期：2026-11-19
+> 版本：v1.2　日期：2026-11-27
 > 本文是 `docs/architecture.md` §4.1 的实现级细化：字节格式、取值规则、恢复流程与不变量。语义以本文为准；概念与权衡见架构文档。
 > 对应里程碑：M0（W1）交付 WAL 段原型；W2 memtable+水位；W3 SSTable；W4 归并迭代器/snapshot/compaction。
 >
 > 变更记录：
+> - v1.2（2026-11-27）：按 W1b 评审（docs/code-review-W1b-2026-11-20.md）修订——§3.3 补建段失败清理与段号约定、poison 哨兵 `ErrWALPoisoned`；§3.4 补"crc 错 + 其后全零（preallocation 形态）截断"行。评审 N-7（zero 扫描上限）驳回，理由见 §3.4 规则依据。
 > - v1.1（2026-11-19）：按 W1 代码评审（docs/code-review-W1-2026-11-19.md）修订——§3.3 写入失败语义（poison + 回退截断）与建段持久性（段头 fsync + fsync(dir)）；§3.4 补 len==0 行、细化零填充尾部与 insane len 判据；§4 崩溃窗口补"建段"行；§6.2 补 footer_len 上限。
 > - v1.0（2026-11-19）：W1 定稿。
 
@@ -51,8 +52,8 @@ record（顺序排列，直至 EOF）：
 
 - **一个 Batch 序列化为一条 record**（原子性来源）。
 - `Append` 把 header+payload 合成单个 buffer 做 full-write 循环；`Sync` 落盘并 fsync。事务 commit 必须 Sync（见架构 §4.3）。
-- **写失败语义**（ENOSPC 短写等）：回退截断到本次 `Append` 起点（段保持可重放），writer 进入 poisoned 状态——后续 `Append` 一律报错，调用方必须轮换新段（W2 的 memtable 轮转路径处理）。
-- **建段持久性**：`CreateSegment` 写完段头后 `fsync(文件)` + `fsync(目录)`；否则崩溃可能让段文件随未落盘的目录项一起消失，已 ack 的写无从重放（不变量 4）。
+- **写失败语义**（ENOSPC 短写等）：回退截断到本次 `Append` 起点（段保持可重放），writer 进入 poisoned 状态——后续 `Append` 一律返回 `ErrWALPoisoned`，调用方据 `Poisoned()` 判定并**轮换新段**，不得在原段上继续写（W2 的 memtable 轮转路径处理）。
+- **建段持久性**：`CreateSegment` 写完段头后 `fsync(文件)` + `fsync(目录)`；否则崩溃可能让段文件随未落盘的目录项一起消失，已 ack 的写无从重放（不变量 4）。建段中途失败会清理半成品文件（供重试）；但**段号一旦创建成功过即不复用**——写失败/轮换时调用方必须推进 nextMemNum，另起新号。
 - 段满策略：无（段随 memtable 轮转，不按大小切分）。
 
 ### 3.4 重放与损坏处理（确定性规则）
@@ -69,11 +70,13 @@ record（顺序排列，直至 EOF）：
 | len > 64MiB，且其后还有足够字节 | 中间损坏 | **拒绝启动** |
 | payload 短读（len 合法但字节不足） | 尾部 torn write | **截断到 X** + WARN 日志，继续 |
 | crc 不符，且该 record 恰好结束于 EOF | 尾部损坏 | **截断到 X** + WARN 日志，继续 |
-| crc 不符，且其后还有字节 | 中间损坏 | **拒绝启动** |
+| crc 不符，但该 record 之后至 EOF 全零 | 尾部损坏（preallocation / 未写落 extent 形态；全零区域无合法 record） | **截断到 X** + WARN 日志，继续 |
+| crc 不符，且其后还有非零字节 | 中间损坏 | **拒绝启动** |
 
 规则依据：
 
 - **截断不丢已 ack 数据**：Append 顺序写、commit 时 Sync，已 ack 数据必在最后一次 fsync 之前的字节前缀内；fsync 成功的前缀崩溃后必须完好可见（否则是硬件/文件系统违约，超出 WAL 规则能处理的范围）。因此首个损坏点之后的任何数据都未被 ack。
+- **零扫描不设上限**（评审 N-7 驳回理由）：段大小受 memtable 轮转约束（默认 4MB 量级），全零扫描是启动期一次性 O(段大小) 开销，可接受；若设上限反而与 preallocation（未来 P2 优化）冲突——预分配段的合法零尾部可能超过任意固定上限。届时如引入超大预分配再重议。
 - 截断后立即 fsync，让修好的段持久，避免下次重放再走一遍。
 - 所有截断必须由调用方记 WARN 日志（段号、GoodOffset、丢弃字节数）；`wal_tail_crc_errors` 等指标随 M1 指标设施接入。
 - 逃生口：程序级修复入口为 `ReplaySegment(repair=true)`；面向用户的 `debug wal-repair` CLI 推迟到 W5（与崩溃恢复 tooling 一并实现）。
@@ -161,7 +164,7 @@ footer（变长，从文件尾定位）：
 | # | 不变量 | 测试（所在周） |
 |---|---|---|
 | 1 | WAL 段头校验、record round-trip | `TestSegmentHeader` / `TestAppendReplayRoundtrip`（W1） |
-| 2 | 尾部 torn write / 零填充尾部截断 | `TestTornTail*` / `TestZeroFilledTail` / `TestInsaneLenTail`（W1） |
+| 2 | 尾部 torn write / 零填充尾部截断 | `TestTornTail*` / `TestZeroFilledTail` / `TestInsaneLenTail` / `TestBadCRCZeroTail`（W1） |
 | 3 | 中间损坏拒绝启动 | `TestBadCRCMiddle` / `TestInsaneLenMiddle` / `TestZeroFilledMiddle`（W1） |
 | 3a | WAL 写失败不破坏段（poison + 回退截断）；建段含 dir fsync | `TestAppendShortWrite` / `TestCreateSegmentDirSync`（W1） |
 | 4 | 段号永不复用；nextMemNum 恢复 | `TestNextMemNumAfterRestart`（W3–W4） |
