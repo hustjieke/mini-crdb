@@ -1,10 +1,11 @@
 # mini-LSM 设计文档（W1 定稿）
 
-> 版本：v1.2　日期：2026-11-27
+> 版本：v1.3　日期：2026-12-10
 > 本文是 `docs/architecture.md` §4.1 的实现级细化：字节格式、取值规则、恢复流程与不变量。语义以本文为准；概念与权衡见架构文档。
 > 对应里程碑：M0（W1）交付 WAL 段原型；W2 memtable+水位；W3 SSTable；W4 归并迭代器/snapshot/compaction。
 >
 > 变更记录：
+> - v1.3（2026-12-10）：按 W2 计划评审（docs/code-review-W2-plan-2026-12-10.md）定稿 W2 前置设计——§3.2 batch 序列化格式（op 枚举 / Delete tombstone / 解码严格校验）；§4 恢复流程边界语义；§5 比较器注入、大小口径、Put/Delete/Get 契约、poisoned 轮换机制、写停顿边界与 W2 无 flush 上界。
 > - v1.2（2026-11-27）：按 W1b 评审（docs/code-review-W1b-2026-11-20.md）修订——§3.3 补建段失败清理与段号约定、poison 哨兵 `ErrWALPoisoned`；§3.4 补"crc 错 + 其后全零（preallocation 形态）截断"行。评审 N-7（zero 扫描上限）驳回，理由见 §3.4 规则依据。
 > - v1.1（2026-11-19）：按 W1 代码评审（docs/code-review-W1-2026-11-19.md）修订——§3.3 写入失败语义（poison + 回退截断）与建段持久性（段头 fsync + fsync(dir)）；§3.4 补 len==0 行、细化零填充尾部与 insane len 判据；§4 崩溃窗口补"建段"行；§6.2 补 footer_len 上限。
 > - v1.0（2026-11-19）：W1 定稿。
@@ -45,7 +46,19 @@
 record（顺序排列，直至 EOF）：
   len(4B LE)      payload 长度；合法范围 1..64MiB（超出即损坏）
   crc(4B LE)      crc32(Castagnoli)(payload)
-  payload(len B)  一个 Batch 的完整序列化（编码在 W2 定义；W1 原型视为不透明字节）
+  payload(len B)  一个 Batch 的完整序列化（格式见下）
+
+Batch 序列化（W2 定稿）：
+  count(u32 LE)   entry 数，必须 ≥ 1（与 WAL Append 拒空 payload 对齐）
+  entry × count：
+    op(1B)        1 = Put、2 = Delete；其余取值保留
+    klen(u32 LE)  key 长度（≥ 1）
+    key(klen B)
+    vlen(u32 LE)  value 长度（Put 可为 0；Delete 必须为 0——tombstone 由 op 标识）
+    value(vlen B)
+
+解码严格校验：解析后消费字节数必须恰好等于 payload 长度，否则 ErrBatchCorrupt
+（crc 兜磁盘损坏，此断言兜序列化 bug）。
 ```
 
 ### 3.3 写入规则
@@ -99,12 +112,23 @@ record（顺序排列，直至 EOF）：
   | rename + fsync(dir) 之后、删段之前 | 新 SST 可见 → maxFlushed 含它 → 段被跳过 | 不丢不脏（重放幂等性不依赖） |
   | 删段之后 | 数据在 SST 中 | 正常 |
 
+- 恢复流程（W2 落地，边界语义）：
+  1. `ListSegments` 按段号升序逐段 `ReplaySegment(repair=true)`——崩溃留下的 torn tail 当场截断并 fsync（§3.4），避免每次启动重走一遍。
+  2. 重放把 batch 应用进**单个 memtable，忽略 size 上限、不触发轮转/写停顿**——装回历史数据，不得造幻影段污染 nextMemNum。
+  3. `nextMemNum = max(maxFlushedMemNum, max(现存段号)) + 1`（通用式；W2 无 SST，`maxFlushedMemNum` 恒为 0，W3 接入 SST 扫描时勿改本路径）。
+  4. `CreateSegment(nextMemNum)` 建 active 段（段头 fsync + fsync(dir)），重放所得 memtable 作为 active；若已超 memtable-size，首次写入前先轮转。
+  5. W2 验证口径：进程内 Close + Open 模拟重启（kill -9 脚本留 W5）；`server.Start` 接入 LSM 留 W3。
+
 ## 5. memtable 与并发模型（W2 实现依据）
 
-- **无锁跳表**（LevelDB 式）：全局写锁已保证**单写者**；插入用 `atomic.Pointer`（按随机层高链接）；**读路径不持锁**（单写 + 多读无锁）。随机层高：`p = 1/4`，最大 12 层（期望值足够 4MB 数据）。
+- **无锁跳表**（LevelDB 式）：全局写锁已保证**单写者**；插入用 `atomic.Pointer`，节点**自底向上逐层发布**（LevelDB 同款：上层链接建立前下层已完整，读路径沿 next 遍历不会看到半成品节点）；**读路径不持锁**（单写 + 多读无锁）。随机层高：`p = 1/4`，最大 12 层（期望值足够 4MB 数据）。
+- **比较器注入**：memtable/跳表构造时传入比较器（W2 传 `bytes.Compare` 占位，W3 换 MVCC 比较器）——比较器是全 LSM 唯一排序依据（§2），不得写死在跳表内。
 - **单写者**：commit 路径持全局写锁：序列化 batch → WAL append → fsync（Sync 时）→ memtable 插入。
+- **大小口径**：memtable 大小 = `Σ(len(key)+len(value))`（live entries；同 key 覆盖按差值调整；跳表 node 开销不计）——近似值，仅用于轮转阈值与测试。
+- **Put/Delete 语义**：Put 覆盖同 key；Delete 写 tombstone entry（op=2、vlen=0）。Get 合并 active + immutable（**新→旧**）取第一条，tombstone 与缺失同一 not found；契约 `Get(key) (value []byte, found bool, err error)`，value 返回拷贝。
 - **轮转**：active 写满（`--memtable-size`，默认 4MB）→ 原子切换为 immutable 并入队 → 开启新 memtable + 新 WAL 段。
-- **写停顿**：immutable 队列上限 = 2（内部常量）；超过则 commit 返回 `ErrWriteStall`（归 `TxnRetryable` 类），flush 完成后自动解除。
+- **写停顿**：immutable 队列上限 = 2（内部常量）。active 写满需轮转**而队列已满**时，**整条 batch 被拒绝**（不写 WAL、不进 memtable），commit 返回 `ErrWriteStall`（归 `TxnRetryable` 类）；还能塞进 active 的写不受影响。flush 完成后自动解除。**W2 尚无 flush：约 1 active + 2 immutable（默认 ≈12MB）后永久停顿，属预期**——W3 flush 落地后自动解除；W2 只验"触发"，"解除"留 W3/W5。
+- **poisoned 轮换**：触发条件 = WAL `Append` 返回错误**且** `Poisoned()==true`（首次失败返回底层错误；其后的 Append 才返回 `ErrWALPoisoned`）。失败的 batch 整条拒绝——**不 ack、不在新段重试**（未 Sync，不满足不变量 4）。段 ↔ memtable 一一对应，轮换 WAL 段必须同时轮转 memtable（部分满的 memtable 转 immutable 占一个队列位，属预期）。
 - **version set**：当前 SST 集合（L0 列表按 memnum 排序 + L1 列表）由 version set 持有，引用计数；读者注册（§7）持引用；compaction 原子切换；refcount=0 才删文件。
 
 ## 6. SSTable 格式（W3 实现依据）
@@ -167,6 +191,7 @@ footer（变长，从文件尾定位）：
 | 2 | 尾部 torn write / 零填充尾部截断 | `TestTornTail*` / `TestZeroFilledTail` / `TestInsaneLenTail` / `TestBadCRCZeroTail`（W1） |
 | 3 | 中间损坏拒绝启动 | `TestBadCRCMiddle` / `TestInsaneLenMiddle` / `TestZeroFilledMiddle`（W1） |
 | 3a | WAL 写失败不破坏段（poison + 回退截断）；建段含 dir fsync | `TestAppendShortWrite` / `TestCreateSegmentDirSync`（W1） |
+| 3b | batch 解码严格校验（消费字节数 == payload 长度，count ≥ 1） | `TestBatchDecodeCorrupt`（W2） |
 | 4 | 段号永不复用；nextMemNum 恢复 | `TestNextMemNumAfterRestart`（W3–W4） |
 | 5 | maxFlushedMemNum 单调不减 | `TestMemNumMonotonic`（W4–W5） |
 | 6 | flush 后段回收；rename 后删段前崩溃不丢不脏 | `TestSegmentRecycled` / `TestCrashBetweenRenameAndDelete`（W3–W5） |
