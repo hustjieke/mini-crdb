@@ -1,6 +1,6 @@
 # mini-crdb
 
-基于 CockroachDB 代码与设计的单机版 mini-cockroach（学习导向）：自研最小化 LSM（mini-LSM）+ MVCC 单机 KV，之上自研 SQL 层（行式火山 + 向量化双执行引擎），最终编译为单一二进制。
+基于 CockroachDB 代码与设计的单机版 mini-cockroach：自研最小化 LSM（mini-LSM）+ MVCC 单机 KV，之上自研 SQL 层（行式火山 + 向量化双执行引擎），最终编译为单一二进制。
 
 ## 文档
 
