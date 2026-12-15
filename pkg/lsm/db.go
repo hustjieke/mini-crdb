@@ -19,6 +19,8 @@ type Options struct {
 // 并发模型（docs/lsm-design.md §5）：写路径全局写锁串行化
 // （序列化 batch → WAL Append → Sync → memtable 插入）；读路径无锁。
 type DB struct {
+	// dir 与 cmp 供后续 issue 使用：恢复（列段重放）、
+	// 轮转（newMemtable(cmp) 建新 active/immutable）。
 	dir string
 	cmp func(a, b []byte) int
 

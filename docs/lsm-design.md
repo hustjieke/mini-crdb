@@ -1,10 +1,11 @@
 # mini-LSM 设计文档（W1 定稿）
 
-> 版本：v1.3　日期：2026-12-10
+> 版本：v1.4　日期：2026-12-15
 > 本文是 `docs/architecture.md` §4.1 的实现级细化：字节格式、取值规则、恢复流程与不变量。语义以本文为准；概念与权衡见架构文档。
 > 对应里程碑：M0（W1）交付 WAL 段原型；W2 memtable+水位；W3 SSTable；W4 归并迭代器/snapshot/compaction。
 >
 > 变更记录：
+> - v1.4（2026-12-15）：按 DB commit 路径评审（PR #7）修订——§3.3 补 Sync 失败语义（回退到 syncedOff + poison）；§5 明确 batch 原子性 = 崩溃原子性，并发可见性原子性由 W3 readTS 保证；§4 恢复流程补空段处理。
 > - v1.3（2026-12-10）：按 W2 计划评审（docs/code-review-W2-plan-2026-12-10.md）定稿 W2 前置设计——§3.2 batch 序列化格式（op 枚举 / Delete tombstone / 解码严格校验）；§4 恢复流程边界语义；§5 比较器注入、大小口径、Put/Delete/Get 契约、poisoned 轮换机制、写停顿边界与 W2 无 flush 上界。
 > - v1.2（2026-11-27）：按 W1b 评审（docs/code-review-W1b-2026-11-20.md）修订——§3.3 补建段失败清理与段号约定、poison 哨兵 `ErrWALPoisoned`；§3.4 补"crc 错 + 其后全零（preallocation 形态）截断"行。评审 N-7（zero 扫描上限）驳回，理由见 §3.4 规则依据。
 > - v1.1（2026-11-19）：按 W1 代码评审（docs/code-review-W1-2026-11-19.md）修订——§3.3 写入失败语义（poison + 回退截断）与建段持久性（段头 fsync + fsync(dir)）；§3.4 补 len==0 行、细化零填充尾部与 insane len 判据；§4 崩溃窗口补"建段"行；§6.2 补 footer_len 上限。
@@ -66,6 +67,7 @@ Batch 序列化（W2 定稿）：
 - **一个 Batch 序列化为一条 record**（原子性来源）。
 - `Append` 把 header+payload 合成单个 buffer 做 full-write 循环；`Sync` 落盘并 fsync。事务 commit 必须 Sync（见架构 §4.3）。
 - **写失败语义**（ENOSPC 短写等）：回退截断到本次 `Append` 起点（段保持可重放），writer 进入 poisoned 状态——后续 `Append` 一律返回 `ErrWALPoisoned`，调用方据 `Poisoned()` 判定并**轮换新段**，不得在原段上继续写（W2 的 memtable 轮转路径处理）。
+- **Sync 失败与 Append 失败同等对待**：record 可能已进 page cache，不回退则后续 Sync 会把"已报错"的 batch 顺带刷盘（失败 batch 变 durable，客户端重试会二次应用）。因此 Sync 失败时回退截断到**最近一次 Sync 成功的偏移**（`syncedOff`，丢弃本次所有未 ack record）+ poison writer。边界：fsync 失败语义上"结果未知"（数据可能已部分落盘），回退为尽力而为。poisoned 后 `Append`/`Sync` 均返回 `ErrWALPoisoned`，`Close` 始终可用。
 - **建段持久性**：`CreateSegment` 写完段头后 `fsync(文件)` + `fsync(目录)`；否则崩溃可能让段文件随未落盘的目录项一起消失，已 ack 的写无从重放（不变量 4）。建段中途失败会清理半成品文件（供重试）；但**段号一旦创建成功过即不复用**——写失败/轮换时调用方必须推进 nextMemNum，另起新号。
 - 段满策略：无（段随 memtable 轮转，不按大小切分）。
 
@@ -118,12 +120,14 @@ Batch 序列化（W2 定稿）：
   3. `nextMemNum = max(maxFlushedMemNum, max(现存段号)) + 1`（通用式；W2 无 SST，`maxFlushedMemNum` 恒为 0，W3 接入 SST 扫描时勿改本路径）。
   4. `CreateSegment(nextMemNum)` 建 active 段（段头 fsync + fsync(dir)），重放所得 memtable 作为 active；若已超 memtable-size，首次写入前先轮转。
   5. W2 验证口径：进程内 Close + Open 模拟重启（kill -9 脚本留 W5）；`server.Start` 接入 LSM 留 W3。
+  6. 空段（仅段头、无 record）直接跳过重放——Open 预先建空段是正常形态，恢复时不得因此重复建段。
 
 ## 5. memtable 与并发模型（W2 实现依据）
 
 - **无锁跳表**（LevelDB 式）：全局写锁已保证**单写者**；插入用 `atomic.Pointer`，节点**自底向上逐层发布**（LevelDB 同款：上层链接建立前下层已完整，读路径沿 next 遍历不会看到半成品节点）；**读路径不持锁**（单写 + 多读无锁）。随机层高：`p = 1/4`，最大 12 层（期望值足够 4MB 数据）。
 - **比较器注入**：memtable/跳表构造时传入比较器（W2 传 `bytes.Compare` 占位，W3 换 MVCC 比较器）——比较器是全 LSM 唯一排序依据（§2），不得写死在跳表内。
 - **单写者**：commit 路径持全局写锁：序列化 batch → WAL append → fsync（Sync 时）→ memtable 插入。
+- **batch 原子性 = 崩溃原子性**：一个 batch = 一条 WAL record，恢复时要么全部重放要么全部丢弃。多 entry batch 在 memtable apply 期间可能被并发读**部分观察**到——并发可见性原子性由 W3 的 MVCC readTS / 写序列号保证；W2 无事务，此为已知边界（单 key Put/Delete 不受影响）。
 - **大小口径**：memtable 大小 = `Σ(len(key)+len(value))`（live entries；同 key 覆盖按差值调整；跳表 node 开销不计）——近似值，仅用于轮转阈值与测试。
 - **Put/Delete 语义**：Put 覆盖同 key；Delete 写 tombstone entry（op=2、vlen=0）。Get 合并 active + immutable（**新→旧**）取第一条，tombstone 与缺失同一 not found；契约 `Get(key) (value []byte, found bool, err error)`，value 返回拷贝。
 - **轮转**：active 写满（`--memtable-size`，默认 4MB）→ 原子切换为 immutable 并入队 → 开启新 memtable + 新 WAL 段。
