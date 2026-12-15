@@ -2,6 +2,7 @@ package lsm
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -166,5 +167,42 @@ func TestDBReopenNewSegment(t *testing.T) {
 	}
 	if err := db2.Put([]byte("k2"), []byte("v2")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDBSyncFailure(t *testing.T) {
+	db, err := Open(t.TempDir(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// 注入 Sync 失败的 WAL writer（同包测试直接替换）。
+	stub := &stubWalFile{}
+	if err := writeSegmentHeader(stub); err != nil {
+		t.Fatal(err)
+	}
+	stub.failSync = true
+	db.mu.Lock()
+	db.wal = &SegmentWriter{f: stub, off: walHeaderSize, syncedOff: walHeaderSize}
+	db.mu.Unlock()
+
+	if err := db.Put([]byte("k"), []byte("v")); err == nil {
+		t.Fatal("expected sync failure")
+	}
+	// 未 ack 的写不可见。
+	if _, found, _ := db.Get([]byte("k")); found {
+		t.Fatal("failed batch must not be visible")
+	}
+	if !db.wal.Poisoned() {
+		t.Fatal("wal should be poisoned after sync failure")
+	}
+	// record 已回退：stub 中只剩段头。
+	if len(stub.data) != walHeaderSize {
+		t.Fatalf("rollback failed: data len %d, want %d", len(stub.data), walHeaderSize)
+	}
+	// 后续写被拒绝（poisoned 轮换逻辑在后续 issue 接入）。
+	if err := db.Put([]byte("k2"), []byte("v2")); !errors.Is(err, ErrWALPoisoned) {
+		t.Fatalf("expected ErrWALPoisoned, got %v", err)
 	}
 }

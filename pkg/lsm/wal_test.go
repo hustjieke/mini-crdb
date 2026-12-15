@@ -322,6 +322,7 @@ func TestEmptySegment(t *testing.T) {
 type stubWalFile struct {
 	data     []byte
 	failNext bool // 下一次 Write 短写并返回 ENOSPC 形态错误
+	failSync bool // 下一次 Sync 返回 EIO 形态错误
 }
 
 func (s *stubWalFile) Write(p []byte) (int, error) {
@@ -335,7 +336,13 @@ func (s *stubWalFile) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *stubWalFile) Sync() error { return nil }
+func (s *stubWalFile) Sync() error {
+	if s.failSync {
+		s.failSync = false
+		return errors.New("input/output error")
+	}
+	return nil
+}
 
 func (s *stubWalFile) Truncate(size int64) error {
 	s.data = s.data[:size]
@@ -513,5 +520,54 @@ func TestWriteFull(t *testing.T) {
 	// n==0 且 err==nil：io.ErrShortWrite。
 	if err := writeFull(&zeroWriter{}, []byte("a")); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("expected io.ErrShortWrite, got %v", err)
+	}
+}
+
+func TestSyncFailureRollback(t *testing.T) {
+	stub := &stubWalFile{}
+	if err := writeSegmentHeader(stub); err != nil {
+		t.Fatal(err)
+	}
+	w := &SegmentWriter{f: stub, off: walHeaderSize, syncedOff: walHeaderSize}
+	if err := w.Append([]byte("rec1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	goodOff := w.off
+
+	// 第二次 Append 成功但 Sync 失败：record 必须回退到 syncedOff，writer poisoned。
+	if err := w.Append([]byte("rec2")); err != nil {
+		t.Fatal(err)
+	}
+	stub.failSync = true
+	if err := w.Sync(); err == nil {
+		t.Fatal("expected sync failure")
+	}
+	if int64(len(stub.data)) != goodOff {
+		t.Fatalf("rollback: data len %d, want %d", len(stub.data), goodOff)
+	}
+	if !w.Poisoned() {
+		t.Fatal("writer should be poisoned")
+	}
+	if err := w.Append([]byte("rec3")); !errors.Is(err, ErrWALPoisoned) {
+		t.Fatalf("expected ErrWALPoisoned, got %v", err)
+	}
+	if err := w.Sync(); !errors.Is(err, ErrWALPoisoned) {
+		t.Fatalf("expected ErrWALPoisoned, got %v", err)
+	}
+	// 段保持可重放：只有 rec1，无截断标记。
+	dir := t.TempDir()
+	path := filepath.Join(dir, SegmentFileName(1))
+	if err := os.WriteFile(path, stub.data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, st, err := replayAll(t, path, false)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if st.Truncated || st.Records != 1 || len(got) != 1 || string(got[0]) != "rec1" {
+		t.Fatalf("stats: %+v, got %q", st, got)
 	}
 }

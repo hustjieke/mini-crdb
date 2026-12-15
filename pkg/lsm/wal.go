@@ -52,11 +52,12 @@ type walFile interface {
 // SegmentWriter 向单个 WAL 段追加 record。不是并发安全的：
 // 按设计（docs/lsm-design.md §5）由全局写锁串行使用。
 type SegmentWriter struct {
-	mu      sync.Mutex // 仅保护 Sync 与 Append 的交错；同一时刻只有一个写者
-	f       walFile
-	off     int64 // 当前写入偏移（含段头）；写失败回退截断时使用
-	failed  bool  // 写失败后置位：writer 报废（段已回退截断、保持可重放）
-	failErr error // 导致 poisoned 的原始错误
+	mu        sync.Mutex // 仅保护 Sync 与 Append 的交错；同一时刻只有一个写者
+	f         walFile
+	off       int64 // 当前写入偏移（含段头）；写失败回退截断时使用
+	syncedOff int64 // 最近一次 Sync 成功的偏移；Sync 失败回退截断到此
+	failed    bool  // 写失败后置位：writer 报废（段已回退截断、保持可重放）
+	failErr   error // 导致 poisoned 的原始错误
 }
 
 // SegmentFileName 返回段号对应的文件名（%06d.log，超出位宽自然扩展）。
@@ -136,7 +137,7 @@ func CreateSegment(dir string, num uint64) (*SegmentWriter, error) {
 	if err := syncDir(dir); err != nil {
 		return fail(err)
 	}
-	return &SegmentWriter{f: f, off: walHeaderSize}, nil
+	return &SegmentWriter{f: f, off: walHeaderSize, syncedOff: walHeaderSize}, nil
 }
 
 // Append 追加一条 record（len + crc + payload）。payload 必须非空且 ≤ 64MiB。
@@ -189,15 +190,31 @@ func writeFull(w io.Writer, p []byte) error {
 	return nil
 }
 
-// Sync 将已追加的内容落盘并 fsync。poisoned writer 仍可 Sync/Close：
-// 失败前已追加的字节是完好的。
+// Sync 将已追加的内容落盘并 fsync。
+//
+// Sync 失败与 Append 失败同等处理（docs/lsm-design.md §3.3）：record 可能
+// 已进 page cache，不回退则后续 Sync 会把"已报错"的 batch 顺带刷盘。
+// 因此回退截断到最近一次 Sync 成功的偏移（丢弃本次所有未 ack record）
+// 并 poison writer，调用方必须轮换新段。
+// 边界：fsync 失败语义上"结果未知"（数据可能已部分落盘），回退为尽力而为。
 func (w *SegmentWriter) Sync() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.f.Sync()
+	if w.failed {
+		return fmt.Errorf("%w: previous write failed: %v", ErrWALPoisoned, w.failErr)
+	}
+	if err := w.f.Sync(); err != nil {
+		w.f.Truncate(w.syncedOff) // 尽力回退未落盘的 record
+		w.f.Sync()                // 尽力让回退落盘；不掩盖原始错误
+		w.failed = true
+		w.failErr = err
+		return fmt.Errorf("lsm: wal sync: %w", err)
+	}
+	w.syncedOff = w.off
+	return nil
 }
 
-// Close 关闭段文件（不隐式 Sync；调用方自行保证）。
+// Close 关闭段文件（不隐式 Sync；调用方自行保证）。poisoned 后仍可用。
 func (w *SegmentWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
